@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TLE Orbit Propagator</title>
+  <script src="https://cdn.jsdelivr.net/npm/satellite.js@6.0.1/dist/satellite.min.js"></script>
+  <style>
+    :root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+    body { max-width: 1000px; margin: 2rem auto; padding: 0 1rem; }
+    h1 { margin-bottom: .25rem; }
+    .hint { color: GrayText; margin-top: 0; }
+    label { display: block; font-weight: 600; margin: 1rem 0 .35rem; }
+    textarea, input, button { box-sizing: border-box; font: inherit; }
+    textarea { width: 100%; min-height: 7rem; padding: .7rem; font-family: ui-monospace, monospace; }
+    .controls { display: flex; flex-wrap: wrap; gap: 1rem; align-items: end; }
+    .controls label { margin-bottom: 0; }
+    input { display: block; padding: .45rem; margin-top: .35rem; }
+    button { padding: .55rem 1rem; cursor: pointer; }
+    #status { min-height: 1.5em; color: #b33; }
+    .table-wrap { overflow-x: auto; }
+    table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+    th, td { padding: .45rem; border-bottom: 1px solid GrayText; text-align: right; white-space: nowrap; }
+    th:first-child, td:first-child { text-align: left; }
+    canvas { width: 100%; height: 300px; border: 1px solid GrayText; margin-top: 1rem; }
+    .note { font-size: .9rem; color: GrayText; }
+  </style>
+</head>
+<body>
+  <h1>TLE Orbit Propagator</h1>
+  <p class="hint">The latest TLE is downloaded automatically. You can also enter a two-line element set manually.</p>
+
+  <label for="tle">TLE (name line optional, followed by line 1 and line 2)</label>
+  <textarea id="tle" spellcheck="false" placeholder="ISS (ZARYA)&#10;1 25544U 98067A   ...&#10;2 25544  51.6400 ..."></textarea>
+
+  <div class="controls">
+    <label>NORAD catalog ID<input id="norad-id" type="number" min="1" step="1" value="25544"></label>
+    <button id="fetch-tle" type="button">Get latest TLE</button>
+    <label>Start time (UTC)<input id="start" type="datetime-local"></label>
+    <label>Duration (hours)<input id="duration" type="number" min="0.1" max="168" step="0.5" value="24"></label>
+    <label>Step (minutes)<input id="step" type="number" min="1" max="1440" step="1" value="10"></label>
+    <button id="run">Propagate</button>
+  </div>
+  <p id="status" role="status"></p>
+  <canvas id="plot" aria-label="Ground track longitude versus latitude"></canvas>
+  <p class="note">Ground track is plotted as longitude versus latitude. Altitude is geodetic height above the WGS-84 ellipsoid. TLE accuracy degrades over time; this is not a precision ephemeris.</p>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>UTC</th><th>Latitude (°)</th><th>Longitude (°)</th><th>Altitude (km)</th><th>Speed (km/s)</th></tr></thead>
+      <tbody id="results"></tbody>
+    </table>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const startInput = $('start');
+    const now = new Date();
+    startInput.value = new Date(now.getTime() - now.getTimezoneOffset() * 60000)
+      .toISOString().slice(0, 16);
+
+    async function fetchLatestTle(propagateAfterLoad = true) {
+      const noradId = $('norad-id').value.trim();
+      if (!/^\d+$/.test(noradId)) {
+        $('status').textContent = 'Enter a valid NORAD catalog ID.';
+        return;
+      }
+
+      const status = $('status');
+      status.textContent = 'Downloading latest TLE...';
+      try {
+        const url = `https://celestrak.org/NORAD/elements/gp.php?CATNR=${encodeURIComponent(noradId)}&FORMAT=tle`;
+        const response = await fetch(url, { cache: 'no-store' });
+        if (!response.ok) throw new Error(`TLE download failed (${response.status}).`);
+        const text = (await response.text()).trim();
+        const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+        if (!lines.some(line => line.startsWith('1 ')) || !lines.some(line => line.startsWith('2 '))) {
+          throw new Error('CelesTrak did not return a valid TLE.');
+        }
+
+        $('tle').value = text;
+        status.textContent = `Latest TLE loaded for NORAD ${noradId}.`;
+        if (propagateAfterLoad) propagate();
+      } catch (error) {
+        status.textContent = `${error.message || 'TLE download failed.'} You can enter a TLE manually or try again.`;
+      }
+    }
+
+    function parseTle(text) {
+      const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+      const line1 = lines.find(line => line.startsWith('1 '));
+      const line2 = lines.find(line => line.startsWith('2 '));
+      if (!line1 || !line2) throw new Error('Provide valid TLE line 1 and line 2.');
+      return satellite.twoline2satrec(line1, line2);
+    }
+
+    function drawTrack(points) {
+      const canvas = $('plot');
+      const rect = canvas.getBoundingClientRect();
+      const scale = window.devicePixelRatio || 1;
+      canvas.width = Math.max(1, Math.round(rect.width * scale));
+      canvas.height = Math.max(1, Math.round(rect.height * scale));
+      const ctx = canvas.getContext('2d');
+      ctx.scale(scale, scale);
+      const w = rect.width, h = rect.height, pad = 38;
+      const x = lon => pad + (lon + 180) / 360 * (w - 2 * pad);
+      const y = lat => h - pad - (lat + 90) / 180 * (h - 2 * pad);
+
+      ctx.clearRect(0, 0, w, h);
+      ctx.font = '12px system-ui';
+      ctx.strokeStyle = '#888'; ctx.fillStyle = '#888'; ctx.lineWidth = 1;
+      for (let lon = -180; lon <= 180; lon += 60) {
+        ctx.beginPath(); ctx.moveTo(x(lon), pad); ctx.lineTo(x(lon), h - pad); ctx.stroke();
+        ctx.textAlign = 'center'; ctx.fillText(String(lon), x(lon), h - 12);
+      }
+      for (let lat = -60; lat <= 60; lat += 30) {
+        ctx.beginPath(); ctx.moveTo(pad, y(lat)); ctx.lineTo(w - pad, y(lat)); ctx.stroke();
+        ctx.textAlign = 'right'; ctx.fillText(String(lat), pad - 6, y(lat) + 4);
+      }
+      ctx.textAlign = 'center'; ctx.fillText('Longitude (°)', w / 2, h - 2);
+      ctx.save(); ctx.translate(12, h / 2); ctx.rotate(-Math.PI / 2);
+      ctx.fillText('Latitude (°)', 0, 0); ctx.restore();
+
+      ctx.strokeStyle = '#1687d9'; ctx.lineWidth = 2; ctx.beginPath();
+      let previous = null;
+      for (const point of points) {
+        if (previous && Math.abs(point.lon - previous.lon) > 180) ctx.moveTo(x(point.lon), y(point.lat));
+        else if (previous) ctx.lineTo(x(point.lon), y(point.lat));
+        else ctx.moveTo(x(point.lon), y(point.lat));
+        previous = point;
+      }
+      ctx.stroke();
+    }
+
+    function propagate() {
+      $('status').textContent = '';
+      $('results').replaceChildren();
+      try {
+        if (!window.satellite) throw new Error('SGP4 library did not load. Check your internet connection.');
+        const satrec = parseTle($('tle').value);
+        if (satrec.error) throw new Error(`TLE could not be initialized (SGP4 error ${satrec.error}).`);
+        const start = new Date(startInput.value);
+        const hours = Number($('duration').value);
+        const stepMinutes = Number($('step').value);
+        if (!Number.isFinite(start.getTime())) throw new Error('Choose a valid start time.');
+        if (!(hours > 0 && hours <= 168) || !(stepMinutes > 0)) throw new Error('Duration must be 0–168 hours and step must be positive.');
+
+        const totalMinutes = hours * 60;
+        const count = Math.ceil(totalMinutes / stepMinutes);
+        if (count > 10000) throw new Error('Too many samples; increase the step size.');
+        const points = [];
+        const fragment = document.createDocumentFragment();
+        for (let i = 0; i <= count; i++) {
+          const minutes = Math.min(i * stepMinutes, totalMinutes);
+          const date = new Date(start.getTime() + minutes * 60000);
+          const state = satellite.propagate(satrec, date);
+          if (!state.position || !state.velocity) throw new Error(`Propagation failed at ${date.toISOString()}.`);
+          const gmst = satellite.gstime(date);
+          const geo = satellite.eciToGeodetic(state.position, gmst);
+          const lat = satellite.degreesLat(geo.latitude);
+          const lon = satellite.degreesLong(geo.longitude);
+          const altitude = geo.height;
+          const speed = Math.hypot(state.velocity.x, state.velocity.y, state.velocity.z);
+          points.push({ lat, lon });
+          const row = document.createElement('tr');
+          [date.toISOString().replace('.000Z', 'Z'), lat.toFixed(3), lon.toFixed(3), altitude.toFixed(2), speed.toFixed(3)]
+            .forEach(value => { const cell = document.createElement('td'); cell.textContent = value; row.append(cell); });
+          fragment.append(row);
+        }
+        $('results').append(fragment);
+        drawTrack(points);
+      } catch (error) {
+        $('status').textContent = error.message || 'Propagation failed.';
+        drawTrack([]);
+      }
+    }
+
+    $('run').addEventListener('click', propagate);
+    $('fetch-tle').addEventListener('click', () => fetchLatestTle(true));
+    $('norad-id').addEventListener('keydown', event => {
+      if (event.key === 'Enter') fetchLatestTle(true);
+    });
+    fetchLatestTle(true);
+    window.addEventListener('resize', () => {
+      const rows = [...$('results').rows];
+      if (!rows.length) return;
+      drawTrack(rows.map(row => ({ lat: Number(row.cells[1].textContent), lon: Number(row.cells[2].textContent) })));
+    });
+  </script>
+</body>
+</html>
+
+

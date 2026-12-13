@@ -22,7 +22,8 @@
     table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
     th, td { padding: .45rem; border-bottom: 1px solid GrayText; text-align: right; white-space: nowrap; }
     th:first-child, td:first-child { text-align: left; }
-    canvas { width: 100%; height: 300px; border: 1px solid GrayText; margin-top: 1rem; }
+    #orbit-view { width: 100%; height: 440px; border: 1px solid GrayText; margin-top: 1rem; overflow: hidden; background: #07111f; touch-action: none; }
+    #orbit-view canvas { display: block; width: 100%; height: 100%; }
     .note { font-size: .9rem; color: GrayText; }
   </style>
 </head>
@@ -42,8 +43,8 @@
     <button id="run">Propagate</button>
   </div>
   <p id="status" role="status"></p>
-  <canvas id="plot" aria-label="Ground track longitude versus latitude"></canvas>
-  <p class="note">Ground track is plotted as longitude versus latitude. Altitude is geodetic height above the WGS-84 ellipsoid. TLE accuracy degrades over time; this is not a precision ephemeris.</p>
+  <div id="orbit-view" role="img" aria-label="Interactive 3D Earth and satellite orbit"></div>
+  <p class="note">Drag to rotate the 3D view and scroll to zoom. The orbit is shown around a spherical Earth; table altitude is geodetic height above the WGS-84 ellipsoid. TLE accuracy degrades over time; this is not a precision ephemeris.</p>
   <div class="table-wrap">
     <table>
       <thead><tr><th>UTC</th><th>Latitude (°)</th><th>Longitude (°)</th><th>Altitude (km)</th><th>Speed (km/s)</th></tr></thead>
@@ -51,7 +52,9 @@
     </table>
   </div>
 
-  <script>
+  <script type="module">
+    import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
     const $ = (id) => document.getElementById(id);
     const startInput = $('start');
     const now = new Date();
@@ -93,43 +96,135 @@
       return satellite.twoline2satrec(line1, line2);
     }
 
-    function drawTrack(points) {
-      const canvas = $('plot');
-      const rect = canvas.getBoundingClientRect();
-      const scale = window.devicePixelRatio || 1;
-      canvas.width = Math.max(1, Math.round(rect.width * scale));
-      canvas.height = Math.max(1, Math.round(rect.height * scale));
-      const ctx = canvas.getContext('2d');
-      ctx.scale(scale, scale);
-      const w = rect.width, h = rect.height, pad = 38;
-      const x = lon => pad + (lon + 180) / 360 * (w - 2 * pad);
-      const y = lat => h - pad - (lat + 90) / 180 * (h - 2 * pad);
+    function createOrbitView() {
+      const container = $('orbit-view');
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x07111f);
+      const camera = new THREE.PerspectiveCamera(42, 1, 0.01, 1000);
+      camera.up.set(0, 0, 1);
+      const renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      container.replaceChildren(renderer.domElement);
 
-      ctx.clearRect(0, 0, w, h);
-      ctx.font = '12px system-ui';
-      ctx.strokeStyle = '#888'; ctx.fillStyle = '#888'; ctx.lineWidth = 1;
-      for (let lon = -180; lon <= 180; lon += 60) {
-        ctx.beginPath(); ctx.moveTo(x(lon), pad); ctx.lineTo(x(lon), h - pad); ctx.stroke();
-        ctx.textAlign = 'center'; ctx.fillText(String(lon), x(lon), h - 12);
-      }
-      for (let lat = -60; lat <= 60; lat += 30) {
-        ctx.beginPath(); ctx.moveTo(pad, y(lat)); ctx.lineTo(w - pad, y(lat)); ctx.stroke();
-        ctx.textAlign = 'right'; ctx.fillText(String(lat), pad - 6, y(lat) + 4);
-      }
-      ctx.textAlign = 'center'; ctx.fillText('Longitude (°)', w / 2, h - 2);
-      ctx.save(); ctx.translate(12, h / 2); ctx.rotate(-Math.PI / 2);
-      ctx.fillText('Latitude (°)', 0, 0); ctx.restore();
+      scene.add(new THREE.AmbientLight(0x9bb7d1, 1.5));
+      const sunlight = new THREE.DirectionalLight(0xffffff, 2.2);
+      sunlight.position.set(4, -3, 5);
+      scene.add(sunlight);
 
-      ctx.strokeStyle = '#1687d9'; ctx.lineWidth = 2; ctx.beginPath();
-      let previous = null;
-      for (const point of points) {
-        if (previous && Math.abs(point.lon - previous.lon) > 180) ctx.moveTo(x(point.lon), y(point.lat));
-        else if (previous) ctx.lineTo(x(point.lon), y(point.lat));
-        else ctx.moveTo(x(point.lon), y(point.lat));
-        previous = point;
+      const earth = new THREE.Mesh(
+        new THREE.SphereGeometry(1, 48, 32),
+        new THREE.MeshPhongMaterial({ color: 0x15517a, shininess: 18 })
+      );
+      scene.add(earth);
+
+      const gridMaterial = new THREE.LineBasicMaterial({ color: 0x72b9d8, transparent: true, opacity: 0.38 });
+      const addGridLine = positions => {
+        const geometry = new THREE.BufferGeometry().setFromPoints(positions);
+        scene.add(new THREE.Line(geometry, gridMaterial));
+      };
+      for (let latitude = -60; latitude <= 60; latitude += 30) {
+        const lat = latitude * Math.PI / 180;
+        const points = [];
+        for (let longitude = 0; longitude <= 360; longitude += 3) {
+          const lon = longitude * Math.PI / 180;
+          points.push(new THREE.Vector3(1.004 * Math.cos(lat) * Math.cos(lon), 1.004 * Math.cos(lat) * Math.sin(lon), 1.004 * Math.sin(lat)));
+        }
+        addGridLine(points);
       }
-      ctx.stroke();
+      for (let longitude = 0; longitude < 180; longitude += 30) {
+        const lon = longitude * Math.PI / 180;
+        const points = [];
+        for (let latitude = -90; latitude <= 90; latitude += 3) {
+          const lat = latitude * Math.PI / 180;
+          points.push(new THREE.Vector3(1.004 * Math.cos(lat) * Math.cos(lon), 1.004 * Math.cos(lat) * Math.sin(lon), 1.004 * Math.sin(lat)));
+        }
+        for (let latitude = 90; latitude >= -90; latitude -= 3) {
+          const lat = latitude * Math.PI / 180;
+          points.push(new THREE.Vector3(1.004 * Math.cos(lat) * Math.cos(lon + Math.PI), 1.004 * Math.cos(lat) * Math.sin(lon + Math.PI), 1.004 * Math.sin(lat)));
+        }
+        addGridLine(points);
+      }
+
+      let orbitLine = null;
+      let marker = null;
+      let distance = 4.5;
+      let azimuth = -0.65;
+      let polar = 1.08;
+      const updateCamera = () => {
+        camera.position.set(
+          distance * Math.sin(polar) * Math.cos(azimuth),
+          distance * Math.sin(polar) * Math.sin(azimuth),
+          distance * Math.cos(polar)
+        );
+        camera.lookAt(0, 0, 0);
+        renderer.render(scene, camera);
+      };
+      const resize = () => {
+        const width = Math.max(1, container.clientWidth);
+        const height = Math.max(1, container.clientHeight);
+        renderer.setSize(width, height, false);
+        camera.aspect = width / height;
+        camera.updateProjectionMatrix();
+        updateCamera();
+      };
+      let drag = null;
+      renderer.domElement.addEventListener('pointerdown', event => {
+        drag = { x: event.clientX, y: event.clientY };
+        renderer.domElement.setPointerCapture(event.pointerId);
+      });
+      renderer.domElement.addEventListener('pointermove', event => {
+        if (!drag) return;
+        azimuth -= (event.clientX - drag.x) * 0.006;
+        polar = Math.max(0.08, Math.min(Math.PI - 0.08, polar + (event.clientY - drag.y) * 0.006));
+        drag = { x: event.clientX, y: event.clientY };
+        updateCamera();
+      });
+      renderer.domElement.addEventListener('pointerup', () => { drag = null; });
+      renderer.domElement.addEventListener('pointercancel', () => { drag = null; });
+      renderer.domElement.addEventListener('wheel', event => {
+        event.preventDefault();
+        distance = Math.max(1.25, Math.min(80, distance * Math.exp(event.deltaY * 0.001)));
+        updateCamera();
+      }, { passive: false });
+      window.addEventListener('resize', resize);
+      resize();
+
+      return points => {
+        if (orbitLine) {
+          scene.remove(orbitLine);
+          orbitLine.geometry.dispose();
+          orbitLine.material.dispose();
+        }
+        if (marker) {
+          scene.remove(marker);
+          marker.geometry.dispose();
+          marker.material.dispose();
+        }
+        if (!points.length) {
+          updateCamera();
+          return;
+        }
+
+        const positions = points.map(point => new THREE.Vector3(point.x, point.y, point.z));
+        const path = positions.length > 2
+          ? new THREE.CatmullRomCurve3(positions).getPoints((positions.length - 1) * 4)
+          : positions;
+        const geometry = new THREE.BufferGeometry().setFromPoints(path);
+        orbitLine = new THREE.Line(geometry, new THREE.LineBasicMaterial({ color: 0xffae45, linewidth: 2 }));
+        scene.add(orbitLine);
+        marker = new THREE.Mesh(
+          new THREE.SphereGeometry(0.035, 16, 12),
+          new THREE.MeshBasicMaterial({ color: 0xff503d })
+        );
+        marker.position.copy(positions[0]);
+        scene.add(marker);
+        const maxRadius = positions.reduce((maximum, point) => Math.max(maximum, point.length()), 0);
+        distance = Math.max(distance, maxRadius * 1.5);
+        updateCamera();
+      };
     }
+
+    const drawOrbit = createOrbitView();
 
     function propagate() {
       $('status').textContent = '';
@@ -160,17 +255,26 @@
           const lon = satellite.degreesLong(geo.longitude);
           const altitude = geo.height;
           const speed = Math.hypot(state.velocity.x, state.velocity.y, state.velocity.z);
-          points.push({ lat, lon });
+          const cosGmst = Math.cos(gmst);
+          const sinGmst = Math.sin(gmst);
+          points.push({
+            lat,
+            lon,
+            x: (cosGmst * state.position.x + sinGmst * state.position.y) / 6371,
+            y: (-sinGmst * state.position.x + cosGmst * state.position.y) / 6371,
+            z: state.position.z / 6371
+          });
           const row = document.createElement('tr');
           [date.toISOString().replace('.000Z', 'Z'), lat.toFixed(3), lon.toFixed(3), altitude.toFixed(2), speed.toFixed(3)]
             .forEach(value => { const cell = document.createElement('td'); cell.textContent = value; row.append(cell); });
           fragment.append(row);
         }
         $('results').append(fragment);
-        drawTrack(points);
+        if (drawOrbit) drawOrbit(points);
+        else $('status').textContent = '3D view could not be initialized. Check that WebGL is enabled and reload the page.';
       } catch (error) {
         $('status').textContent = error.message || 'Propagation failed.';
-        drawTrack([]);
+        if (drawOrbit) drawOrbit([]);
       }
     }
 
@@ -180,11 +284,6 @@
       if (event.key === 'Enter') fetchLatestTle(true);
     });
     fetchLatestTle(true);
-    window.addEventListener('resize', () => {
-      const rows = [...$('results').rows];
-      if (!rows.length) return;
-      drawTrack(rows.map(row => ({ lat: Number(row.cells[1].textContent), lon: Number(row.cells[2].textContent) })));
-    });
   </script>
 </body>
 </html>
